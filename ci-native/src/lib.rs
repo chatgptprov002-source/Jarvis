@@ -1,7 +1,19 @@
 //! In-process, read-only OS discovery plus a local, non-authoritative profile.
 pub mod model;
 mod platform;
+#[cfg(any(windows,target_os="linux",target_os="android",target_os="macos",target_os="freebsd",target_os="openbsd",target_os="netbsd",target_os="dragonfly"))]
 mod store;
+#[cfg(not(any(windows,target_os="linux",target_os="android",target_os="macos",target_os="freebsd",target_os="openbsd",target_os="netbsd",target_os="dragonfly")))]
+mod store {
+    use super::*;
+    pub struct Store;
+    impl Store{
+        fn unavailable()->io::Error{io::Error::new(io::ErrorKind::Unsupported,"secure persistent storage provider unavailable")}
+        pub fn new(_: &Path)->io::Result<Self>{Err(Self::unavailable())}
+        pub fn load(&self)->io::Result<Profile>{Err(Self::unavailable())}
+        pub fn save(&self,_:&Profile)->io::Result<()>{Err(Self::unavailable())}
+    }
+}
 use model::*;
 use platform::{Native,Platform,Events,DeviceHint};
 use serde_json::{json,Value};
@@ -68,7 +80,7 @@ impl Engine{
     fn flush(&mut self){if !self.dirty{return;}if let Some(store)=&self.store{match store.save(&self.profile){Ok(())=>{self.dirty=false;self.storage_status="saved".into()},Err(e)=>self.storage_status=format!("save failed: {}",e.kind())}}else{self.dirty=false;}}
     pub fn set_wake(&self,cb:Option<extern "C" fn()>){if let Some(e)=&self.events{e.set_wake(cb);}}
     pub fn event_fd(&self)->i64{self.events.as_ref().map_or(-1,Events::fd)}
-    pub fn snapshot(&self)->Value{json!({"startup_status":self.startup_status,"identity_us":self.identity_us,"startup_us":self.startup_us,"storage_status":self.storage_status,"event_status":self.event_status,"mount_status":self.mount_status,"device_status":self.device_status,"inventory_is_not_live":true,"profile":self.profile})}
+    pub fn snapshot(&self)->Value{json!({"adapter":platform::ADAPTER,"startup_status":self.startup_status,"identity_us":self.identity_us,"startup_us":self.startup_us,"storage_status":self.storage_status,"event_status":self.event_status,"mount_status":self.mount_status,"device_status":self.device_status,"inventory_is_not_live":true,"profile":self.profile})}
     fn refresh_mounts(&mut self)->io::Result<usize>{
         let mut current=match Native::mounts(){Ok(v)=>v,Err(e)=>{self.mount_status="unavailable".into();return Err(e)}};
         let old=&self.profile.mounts;let mut changes=0;
