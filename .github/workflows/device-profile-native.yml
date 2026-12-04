@@ -1,0 +1,102 @@
+name: JARVIS native validation
+on:
+  push:
+    branches: [jarvis/device-profile-ci]
+    paths: ['ci-native/**', '.github/workflows/device-profile-native.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-validation-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ci-native
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust version
+        run: |
+          rustc --version
+          cargo --version
+      - name: Release unit and integration tests
+        run: cargo test --release
+      - name: Release binaries
+        run: cargo build --release --locked
+      - name: Native C ABI metrics
+        shell: python
+        run: |
+          import ctypes, pathlib, json, tempfile, time, statistics, sys, os
+          base = pathlib.Path("target/release").resolve()
+          library, cli = {"win32":("jarvis_device_profile.dll","jarvis-device-profile.exe"),"darwin":("libjarvis_device_profile.dylib","jarvis-device-profile")}.get(sys.platform,("libjarvis_device_profile.so","jarvis-device-profile"))
+          lib=ctypes.CDLL(str(base/library))
+          lib.jarvis_dp_abi_version.restype=ctypes.c_uint32
+          assert lib.jarvis_dp_abi_version()==1
+          lib.jarvis_dp_open.argtypes=[ctypes.c_char_p,ctypes.c_uint8]
+          lib.jarvis_dp_open.restype=ctypes.c_void_p
+          lib.jarvis_dp_query.argtypes=[ctypes.c_void_p,ctypes.c_char_p,ctypes.c_char_p]
+          lib.jarvis_dp_query.restype=ctypes.c_void_p
+          lib.jarvis_dp_string_free.argtypes=[ctypes.c_void_p]
+          lib.jarvis_dp_string_free.restype=None
+          lib.jarvis_dp_close.argtypes=[ctypes.c_void_p]
+          lib.jarvis_dp_close.restype=None
+          def query(h,op,arg=b""):
+              p=lib.jarvis_dp_query(h,op,arg)
+              assert p, "null response"
+              try: result=json.loads(ctypes.string_at(p))
+              finally: lib.jarvis_dp_string_free(p)
+              assert result["ok"], "native query failed"
+              return result["result"]
+          def stats(a):
+              a=sorted(a)
+              return {"min":a[0],"p50":statistics.median(a),"p95":a[94],"max":a[-1]}
+          with tempfile.TemporaryDirectory(prefix="jarvis-ci-") as t:
+              state=pathlib.Path(t).resolve()
+              path=str(state).encode("utf-8")
+              h=lib.jarvis_dp_open(path,0)
+              assert h
+              try:
+                  s=query(h,b"snapshot")
+                  assert s["profile"]["schema"]==1
+                  assert s["profile"]["identity"]["account"]
+                  assert query(h,b"folder",b"home")["folder"]
+                  assert query(h,b"folder",b"unknown-ci")["folder"] is None
+                  assert isinstance(query(h,b"mounts")["mounts"],list)
+                  cold={k:s[k] for k in ("startup_us","identity_us","startup_status","storage_status")}
+              finally: lib.jarvis_dp_close(h)
+              assert (state/"device-v1/profile.json").is_file(),"profile persistence failed"
+              identity=[];startup=[];wall=[];status={}
+              c0=time.process_time()
+              for i in range(100):
+                  t0=time.perf_counter_ns()
+                  h=lib.jarvis_dp_open(path,0)
+                  assert h
+                  wall.append((time.perf_counter_ns()-t0)/1000)
+                  try:
+                      s=query(h,b"snapshot")
+                      identity.append(s["identity_us"]);startup.append(s["startup_us"])
+                      k=s["startup_status"];status[k]=status.get(k,0)+1
+                  finally: lib.jarvis_dp_close(h)
+              active_cpu=time.process_time()-c0
+              h=lib.jarvis_dp_open(path,1)
+              assert h
+              try:
+                  ev=query(h,b"snapshot")["event_status"]
+                  query(h,b"events")
+                  c0=time.process_time();time.sleep(2);idle_cpu=time.process_time()-c0
+              finally: lib.jarvis_dp_close(h)
+              result={"platform":sys.platform,"cold":cold,"identity_us":stats(identity),"startup_us":stats(startup),"ffi_open_wall_us":stats(wall),"statuses":status,"identity_p95_target_met":stats(identity)["p95"]<=20000,"active_cpu_seconds":active_cpu,"idle_cpu_seconds_2s":idle_cpu,"library_bytes":(base/library).stat().st_size,"cli_bytes":(base/cli).stat().st_size,"profile_bytes":(state/"device-v1/profile.json").stat().st_size,"event_subscription":ev}
+              print(json.dumps(result,indent=2))
