@@ -1,0 +1,19 @@
+use jarvis_device_profile::{Engine,model::SCHEMA};
+use std::{fs,path::PathBuf,sync::atomic::{AtomicU64,Ordering}};
+static N:AtomicU64=AtomicU64::new(0);
+struct Temp(PathBuf);
+impl Temp{fn new()->Self{let p=std::env::temp_dir().join(format!("jarvis-device-profile-test-{}-{}",std::process::id(),N.fetch_add(1,Ordering::Relaxed)));fs::create_dir(&p).unwrap();{ #[cfg(windows)] let p=p; #[cfg(unix)] let p=p.canonicalize().unwrap(); Self(p) }}}
+impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+#[test] fn actual_native_discovery_and_reopen(){
+    let t=Temp::new();let mut e=Engine::open(&t.0,false);assert_eq!(e.profile.schema,SCHEMA);assert_eq!(e.profile.identity.os,std::env::consts::OS);assert!(e.profile.identity.account.is_some());
+    let r=e.query("folder","unknown-test-name").unwrap();assert!(r["folder"].is_null());assert!(e.query("invalid-op","").is_err());
+    let file=t.0.join("device-v1/profile.json");
+    if !file.is_file(){eprintln!("storage unavailable on temp filesystem");return;}
+    let original=fs::read(&file).unwrap();let old=e.profile.identity.clone();drop(e);
+    let mut e=Engine::open(&t.0,false);if e.profile.identity.same_environment(&old){assert_eq!(e.startup_status,"reused");assert_eq!(fs::read(&file).unwrap(),original);}
+    else if e.profile.identity.same_linux_scope(&old){assert!(e.startup_status.starts_with("scoped_"));}
+    let _=e.query("mounts","");let _=e.query("tools","");
+}
+#[test] fn corrupt_cache_is_never_used(){let t=Temp::new();let e=Engine::open(&t.0,false);let file=t.0.join("device-v1/profile.json");if !file.is_file(){return;}drop(e);fs::write(&file,b"{invalid").unwrap();let e=Engine::open(&t.0,false);assert_ne!(e.startup_status,"reused");assert_ne!(e.startup_status,"scoped_reuse_hardware_unverified");}
+#[test] fn future_schema_not_overwritten(){let t=Temp::new();let e=Engine::open(&t.0,false);let file=t.0.join("device-v1/profile.json");if !file.is_file(){return;}drop(e);let future=b"{\"schema\":999,\"format\":\"future\"}";fs::write(&file,future).unwrap();let e=Engine::open(&t.0,false);assert_eq!(e.startup_status,"future_schema_memory_only");assert_eq!(fs::read(&file).unwrap(),future);}
+#[test] fn explicit_roots_not_permission_grants(){let t=Temp::new();let mut e=Engine::open(&t.0,false);let p=t.0.join("new-root");let arg=format!("projects\n{}",p.display());e.query("register_root",&arg).unwrap();assert!(!e.profile.user_roots["projects"].authoritative);assert!(!p.exists());assert!(e.query("register_root","bad\nrelative").is_err());e.query("unregister_root","projects").unwrap();assert!(e.profile.user_roots.is_empty());}
