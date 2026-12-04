@@ -57,8 +57,13 @@ jobs:
           script=root/"native/device_profile/verification/measure_device_profile.py"
           script.parent.mkdir(parents=True,exist_ok=True)
           shutil.copyfile("ci-integration/measure_device_profile.py",script)
-      - name: Apply integration patch
-        run: git apply --directory=ci-work/r7_impl ci-integration/jarvis.patch
+      - name: Apply integration patch with stable LF line endings
+        shell: python
+        run: |
+          import pathlib, subprocess
+          p=pathlib.Path('ci-integration/jarvis.patch')
+          p.write_bytes(p.read_bytes().replace(b'\r\n',b'\n'))
+          subprocess.run(['git','-c','core.autocrlf=false','apply','--directory=ci-work/r7_impl',str(p)],check=True)
       - name: Build release library
         working-directory: ci-work/r7_impl/native/device_profile
         run: cargo build --release
