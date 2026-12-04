@@ -1,0 +1,44 @@
+name: JARVIS Android real ABI and app sandbox
+on:
+  push:
+    branches: [jarvis/device-profile-universal-v2]
+    paths: ['ci-android/**', '.github/workflows/device-profile-android-sandbox.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android-sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            ci-native
+            ci-android
+      - name: Install Android SDK build tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Build all four Android ABIs, exact Cargo test executables and two probe APKs
+        run: python ci-android/verify.py build
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: python ci-android/verify.py execute
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Android-all-ABIs-verified
+          path: |
+            ci-native/target/*/release/libjarvis_device_profile.so
+            ci-android/out/android-verification.json
+          if-no-files-found: error
+          retention-days: 7
