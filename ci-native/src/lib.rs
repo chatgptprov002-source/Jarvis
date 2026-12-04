@@ -43,10 +43,13 @@ impl Engine{
         let mut write_needed=false;
         let profile=if reusable{
             let mut p=loaded.expect("checked above");startup_status=if strong{"reused"}else if identity.os=="macos"{"scoped_reuse_installation_unverified"}else{"scoped_reuse_hardware_unverified"}.into();
-            if scoped { // static hardware must not be assumed to belong to the same physical host
+            let version_changed=p.identity.version!=identity.version;
+            // macOS scoped identity includes hardware UUID; Linux's scoped identity does not.
+            if (scoped&&identity.os=="linux")||version_changed {
                 let h=Native::hardware();if p.hardware!=h{p.hardware=h;write_needed=true;}
             }
-            if p.identity.version!=identity.version {startup_status=if strong{"os_version_updated"}else{"scoped_os_version_updated"}.into();p.hardware=Native::hardware();write_needed=true;}
+            if version_changed {startup_status=if strong{"os_version_updated"}else{"scoped_os_version_updated"}.into();write_needed=true;}
+            let limitations=Native::limitations();if p.limitations!=limitations{p.limitations=limitations;write_needed=true;}
             if p.identity!=identity{p.identity=identity;write_needed=true;}
             p
         }else{

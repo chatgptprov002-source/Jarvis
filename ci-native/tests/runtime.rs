@@ -25,3 +25,24 @@ impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     assert!(e.query("devices","").unwrap()["devices"].is_array());
     assert!(e.query("events","").unwrap()["event"].is_boolean());
 }
+
+#[test] fn concurrent_writer_is_memory_only(){
+    let t=Temp::new();let mut first=Engine::open(&t.0,false);
+    let file=t.0.join("device-v1/profile.json");if !file.is_file(){eprintln!("storage unavailable");return;}
+    let arg=format!("first\n{}",t.0.join("first").display());first.query("register_root",&arg).unwrap();
+    let before=fs::read(&file).unwrap();
+    let mut second=Engine::open(&t.0,false);
+    assert!(second.snapshot()["storage_status"].as_str().unwrap().starts_with("unavailable:"));
+    second.query("register_root",&format!("second\n{}",t.0.join("second").display())).unwrap();
+    assert_eq!(fs::read(&file).unwrap(),before);drop(second);drop(first);
+    let third=Engine::open(&t.0,false);assert!(!third.snapshot()["storage_status"].as_str().unwrap().starts_with("unavailable:"));
+}
+#[cfg(unix)]
+#[test] fn redirected_state_is_rejected(){
+    use std::os::unix::fs::symlink;
+    let t=Temp::new();let target=t.0.join("actual");fs::create_dir(&target).unwrap();
+    let alias=t.0.join("alias");symlink(&target,&alias).unwrap();
+    let e=Engine::open(&alias.join("nested"),false);
+    assert!(e.snapshot()["storage_status"].as_str().unwrap().starts_with("unavailable:"));
+    assert!(!target.join("nested").exists());
+}

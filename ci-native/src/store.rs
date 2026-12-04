@@ -2,12 +2,45 @@ use crate::{model::Profile,platform::{err,Native,Platform}};
 use std::{fs::{self,File,OpenOptions},io::{self,Write,Read},path::{Path,PathBuf},sync::atomic::{AtomicU64,Ordering}};
 const MAX:usize=4*1024*1024;
 static COUNTER:AtomicU64=AtomicU64::new(0);
-pub struct Store{dir:PathBuf}
+pub struct Store{dir:PathBuf,_lock:File}
 fn check_dir(path:&Path)->io::Result<()> {
     let md=fs::symlink_metadata(path)?;if !md.is_dir()||md.file_type().is_symlink(){return Err(err("profile directory is not a real directory"));}
     #[cfg(unix)] {use std::os::unix::fs::MetadataExt;if md.uid()!=unsafe{libc::geteuid()}||md.mode()&0o077!=0{return Err(err("profile directory must be owned by current effective user with mode 0700"));}}
     #[cfg(windows)] {use std::os::windows::fs::MetadataExt;if md.file_attributes()&0x400!=0{return Err(err("profile directory is a reparse point"));}}
     Ok(())
+}
+// Reject existing redirected ancestors before opening or creating a local cache.
+fn check_ancestors(path:&Path)->io::Result<()> {
+    use std::path::Component;
+    if path.components().any(|c|matches!(c,Component::ParentDir)){return Err(err("parent traversal in state directory"));}
+    let ancestors:Vec<_>=path.ancestors().collect();
+    for p in ancestors.into_iter().rev(){
+        if !p.has_root(){continue;}
+        match fs::symlink_metadata(p){
+            Ok(md)=>{
+                if !md.is_dir()||md.file_type().is_symlink(){return Err(err("redirected state directory ancestor"));}
+                #[cfg(windows)] {use std::os::windows::fs::MetadataExt;if md.file_attributes()&0x400!=0{return Err(err("reparse state directory ancestor"));}}
+            },
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>break,
+            Err(e)=>return Err(e)
+        }
+    }
+    Ok(())
+}
+// A second engine may discover live facts but must not overwrite the first writer's cache.
+fn acquire_lock(dir:&Path)->io::Result<File>{
+    let mut opt=OpenOptions::new();opt.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opt.mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
+    #[cfg(windows)]{use std::os::windows::fs::OpenOptionsExt;opt.share_mode(0).custom_flags(0x00200000);}
+    let f=opt.open(dir.join(".profile.lock"))?;let md=f.metadata()?;
+    if !md.is_file(){return Err(err("invalid profile lock"));}
+    #[cfg(unix)]{
+        use std::{os::unix::{fs::MetadataExt,io::AsRawFd}};
+        if md.uid()!=unsafe{libc::geteuid()}||md.mode()&0o077!=0||md.nlink()!=1{return Err(err("invalid profile lock permissions"));}
+        if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(io::Error::last_os_error());}
+    }
+    #[cfg(windows)]{use std::os::windows::fs::MetadataExt;if md.file_attributes()&0x400!=0{return Err(err("reparse profile lock"));}}
+    Ok(f)
 }
 impl Store{
     pub fn new(state:&Path)->io::Result<Self>{
@@ -18,14 +51,14 @@ impl Store{
         let mut mount=mounts.iter().filter(|m|state.starts_with(Path::new(&m.path))).max_by_key(|m|m.path.len());
         #[cfg(windows)] { if mount.is_none(){let state_l=state.to_string_lossy().to_ascii_lowercase();mount=mounts.iter().filter(|m|state_l.starts_with(&m.path.to_ascii_lowercase())).max_by_key(|m|m.path.len());} }
         if !mount.is_some_and(|m|m.automatic_space_safe){return Err(err("state directory is not on an identified local fixed filesystem"));}
-        fs::create_dir_all(state)?;
+        check_ancestors(state)?;fs::create_dir_all(state)?;check_ancestors(state)?;
         let dir=state.join("device-v1");let mut b=fs::DirBuilder::new();
         #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}
         match b.create(&dir){Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e)}
-        check_dir(&dir)?;Ok(Self{dir})
+        check_dir(&dir)?;let lock=acquire_lock(&dir)?;Ok(Self{dir,_lock:lock})
     }
     pub fn load(&self)->io::Result<Profile>{
-        check_dir(&self.dir)?;let p=self.dir.join("profile.json");let mut opt=OpenOptions::new();opt.read(true);
+        check_ancestors(&self.dir)?;check_dir(&self.dir)?;let p=self.dir.join("profile.json");let mut opt=OpenOptions::new();opt.read(true);
         #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opt.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
         #[cfg(windows)]{use std::os::windows::fs::OpenOptionsExt;opt.custom_flags(0x00200000);}
         let f=opt.open(p)?;let md=f.metadata()?;if !md.is_file()||md.len()>MAX as u64{return Err(err("invalid cache file type or size"));}
@@ -37,7 +70,7 @@ impl Store{
         serde_json::from_value(value).map_err(|e|io::Error::new(io::ErrorKind::InvalidData,e))
     }
     pub fn save(&self,p:&Profile)->io::Result<()>{
-        check_dir(&self.dir)?;let data=serde_json::to_vec(p).map_err(|e|io::Error::new(io::ErrorKind::InvalidData,e))?;
+        check_ancestors(&self.dir)?;check_dir(&self.dir)?;let data=serde_json::to_vec(p).map_err(|e|io::Error::new(io::ErrorKind::InvalidData,e))?;
         if data.len()>MAX{return Err(err("profile exceeds size bound"));}
         let mut opt=OpenOptions::new();opt.write(true).create_new(true);
         #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opt.mode(0o600);}
