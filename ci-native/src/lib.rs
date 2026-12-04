@@ -1,15 +1,15 @@
 //! In-process, read-only OS discovery plus a local, non-authoritative profile.
 pub mod model;
 mod platform;
-#[cfg(any(windows,target_os="linux",target_os="android",target_os="macos",target_os="freebsd",target_os="openbsd",target_os="netbsd",target_os="dragonfly"))]
+#[cfg(any(windows,all(feature="posix",any(target_os="linux",target_os="android",target_os="macos",target_os="freebsd",target_os="openbsd",target_os="netbsd",target_os="dragonfly"))))]
 mod store;
-#[cfg(not(any(windows,target_os="linux",target_os="android",target_os="macos",target_os="freebsd",target_os="openbsd",target_os="netbsd",target_os="dragonfly")))]
+#[cfg(not(any(windows,all(feature="posix",any(target_os="linux",target_os="android",target_os="macos",target_os="freebsd",target_os="openbsd",target_os="netbsd",target_os="dragonfly")))))]
 mod store {
     use super::*;
     pub struct Store;
     impl Store{
         fn unavailable()->io::Error{io::Error::new(io::ErrorKind::Unsupported,"secure persistent storage provider unavailable")}
-        pub fn new(_: &Path)->io::Result<Self>{Err(Self::unavailable())}
+        pub fn new(_: &Path,_:&[Mount])->io::Result<Self>{Err(Self::unavailable())}
         pub fn load(&self)->io::Result<Profile>{Err(Self::unavailable())}
         pub fn save(&self,_:&Profile)->io::Result<()>{Err(Self::unavailable())}
     }
@@ -40,9 +40,13 @@ impl Engine{
     }
     pub fn open(state:&Path,listen:bool)->Self{
         let start=Instant::now();let identity=Native::identity();let identity_us=start.elapsed().as_micros();
-        let (store,mut storage_status)=match store::Store::new(state){Ok(s)=>(Some(s),"available".into()),Err(e)=>(None,format!("unavailable: {}",e.kind()))};
         // Subscribe before inventory so arrivals during discovery can be reconciled later.
         let (events,event_status)=if listen{match Events::new(){Ok(e)=>(Some(e),"subscribed".into()),Err(e)=>(None,format!("unavailable: {}",e.kind()))}}else{(None,"disabled".into())};
+        // Reuse the same observed mount table for locality checks and fresh inventory.
+        let initial_mounts=Native::mounts();
+        let (store,mut storage_status)=match initial_mounts.as_ref().map_err(|e|io::Error::from(e.kind())).and_then(|m|store::Store::new(state,m)){
+            Ok(s)=>(Some(s),"available".into()),Err(e)=>(None,format!("unavailable: {}",e.kind()))
+        };
         let mut startup_status="new_profile".to_owned();let mut future=false;
         let loaded=store.as_ref().and_then(|s|match s.load(){Ok(p)=>Some(p),Err(e) if e.kind()==io::ErrorKind::NotFound=>None,Err(e) if e.kind()==io::ErrorKind::Unsupported=>{future=true;None},Err(e)=>{startup_status="cache_unreadable".into();storage_status=format!("load failed: {}",e.kind());None}});
         // Never overwrite a cache produced by a future schema. It may be restored by a later version.
@@ -68,11 +72,14 @@ impl Engine{
             if future{startup_status="future_schema_memory_only".into();}
             else if !identity.complete(){startup_status="identity_incomplete_rebuilt".into();}
             else if loaded.is_some(){startup_status="identity_or_schema_changed_rebuilt".into();}
-            let mut mounts=match Native::mounts(){Ok(v)=>{mount_status="observed".into();v},Err(_)=>{mount_status="unavailable".into();vec![]}};
+            let mut mounts=match initial_mounts{Ok(v)=>{mount_status="observed".into();v},Err(_)=>{mount_status="unavailable".into();vec![]}};
             for m in &mut mounts{if m.automatic_space_safe{m.space_at_inventory=Native::space(m).ok();}}
             let devices=match Native::devices(){Ok(v)=>{device_status="observed".into();v},Err(_)=>{device_status="unavailable".into();vec![]}};
-            let tools=Native::tools(&mounts);write_needed=true;
-            Profile{schema:SCHEMA,identity,hardware:Native::hardware(),folders:Native::folders(),mounts,devices,tools,user_roots:BTreeMap::new(),limitations:Native::limitations()}
+            let tools=Native::tools(&mounts);
+            let p=Profile{schema:SCHEMA,identity,hardware:Native::hardware(),folders:Native::folders(),mounts,devices,tools,user_roots:BTreeMap::new(),limitations:Native::limitations()};
+            // Fresh discovery is never replaced by untrusted old facts. Compare only to avoid redundant writes.
+            write_needed=!loaded.as_ref().is_some_and(|old|same_static_inventory(old,&p));
+            p
         };
         let mut e=Self{profile,startup_status,identity_us,startup_us:0,store,storage_status,events,event_status,mount_status,device_status,dirty:write_needed};
         e.flush();e.startup_us=start.elapsed().as_micros();e
@@ -80,7 +87,7 @@ impl Engine{
     fn flush(&mut self){if !self.dirty{return;}if let Some(store)=&self.store{match store.save(&self.profile){Ok(())=>{self.dirty=false;self.storage_status="saved".into()},Err(e)=>self.storage_status=format!("save failed: {}",e.kind())}}else{self.dirty=false;}}
     pub fn set_wake(&self,cb:Option<extern "C" fn()>){if let Some(e)=&self.events{e.set_wake(cb);}}
     pub fn event_fd(&self)->i64{self.events.as_ref().map_or(-1,Events::fd)}
-    pub fn snapshot(&self)->Value{json!({"adapter":platform::ADAPTER,"startup_status":self.startup_status,"identity_us":self.identity_us,"startup_us":self.startup_us,"storage_status":self.storage_status,"event_status":self.event_status,"mount_status":self.mount_status,"device_status":self.device_status,"inventory_is_not_live":true,"profile":self.profile})}
+    pub fn snapshot(&self)->Value{json!({"adapter":platform::ADAPTER,"provider_level":platform::PROVIDER_LEVEL,"startup_status":self.startup_status,"identity_us":self.identity_us,"startup_us":self.startup_us,"storage_status":self.storage_status,"event_status":self.event_status,"mount_status":self.mount_status,"device_status":self.device_status,"inventory_is_not_live":true,"profile":self.profile})}
     fn refresh_mounts(&mut self)->io::Result<usize>{
         let mut current=match Native::mounts(){Ok(v)=>v,Err(e)=>{self.mount_status="unavailable".into();return Err(e)}};
         let old=&self.profile.mounts;let mut changes=0;
@@ -124,10 +131,11 @@ impl Engine{
         // dirty; host can dispatch explicitly, and mounts/devices always reconcile on demand.
         match op{
             "snapshot"=>Ok(self.snapshot()),
+            "capabilities"=>Ok(json!({"adapter":platform::ADAPTER,"provider_level":platform::PROVIDER_LEVEL,"process_arch":std::env::consts::ARCH,"os_version_known":self.profile.identity.version.is_some(),"hardware_id_available":self.profile.identity.hardware.is_some(),"installation_id_available":self.profile.identity.installation.is_some(),"account_id_available":self.profile.identity.account.is_some(),"scope_available":self.profile.identity.scope.is_some(),"mount_inventory":self.mount_status,"device_inventory":self.device_status,"events":self.event_status,"storage":self.storage_status,"permission_grant":false})),
             "folder"=>Ok(json!({"folder":self.folder(arg)})),
             "folder_status"=>{
                 let Some(f)=self.folder(arg) else{return Ok(json!({"folder":null,"access":Access::unknown("folder_unavailable")}));};
-                self.refresh_mounts().map_err(|e|e.to_string())?;
+                if self.refresh_mounts().is_err(){return Ok(json!({"folder":f,"access":Access::unknown("mount_inventory_unavailable"),"permission_grant":false}));}
                 let p=Path::new(&f.path);let m=self.profile.mounts.iter().filter(|m|p.starts_with(Path::new(&m.path))).max_by_key(|m|m.path.len());
                 let access=if m.is_some_and(|m|m.automatic_space_safe){Native::folder_access(&f.path)}else{Access::unknown("remote_or_unclassified_deferred")};
                 self.flush();Ok(json!({"folder":f,"access":access,"permission_grant":false}))
@@ -151,6 +159,11 @@ impl Engine{
             _=>Err("unknown operation".into()),
         }
     }
+}
+fn same_static_inventory(a:&Profile,b:&Profile)->bool{
+    a.schema==b.schema&&a.identity==b.identity&&a.hardware==b.hardware&&a.folders==b.folders&&
+    a.mounts.len()==b.mounts.len()&&a.mounts.iter().zip(&b.mounts).all(|(x,y)|x.same_topology(y))&&
+    a.devices==b.devices&&a.tools==b.tools&&a.user_roots==b.user_roots&&a.limitations==b.limitations
 }
 // C ABI: no Python runtime or external process required. Handle is owned by caller.
 // Each handle has a mutex; freeing while a call is in flight is prohibited by the ABI contract.
