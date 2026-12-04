@@ -60,6 +60,8 @@ jobs:
         working-directory: package/JARVIS/native/device_profile
         run: |
           rustc -vV
+          cargo generate-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --release --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked
