@@ -25,6 +25,10 @@ pub trait Platform {
 mod portable;
 #[cfg(any(feature="portable-adapter",not(any(target_os="linux",target_os="windows",target_os="macos"))))]
 pub use portable::{Native,Events};
+#[cfg(any(target_os="linux",target_os="android",feature="portable-adapter",not(any(target_os="windows",target_os="macos"))))]
+mod mountinfo;
+#[cfg(any(target_os="linux",target_os="android",feature="portable-adapter",not(any(target_os="windows",target_os="macos"))))]
+use mountinfo::parse_mountinfo;
 pub const ADAPTER:&str=if cfg!(feature="portable-adapter")||!cfg!(any(target_os="linux",target_os="windows",target_os="macos")){"portable"}else{"native"};
 
 pub fn read_bounded(path: impl AsRef<Path>, limit: usize) -> io::Result<String> {
