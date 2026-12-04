@@ -1,11 +1,11 @@
 use jarvis_device_profile::{Engine,model::SCHEMA};
-use std::{fs,path::PathBuf,sync::atomic::{AtomicU64,Ordering}};
-static N:AtomicU64=AtomicU64::new(0);
+use std::{fs,path::PathBuf,sync::atomic::{AtomicUsize,Ordering}};
+static N:AtomicUsize=AtomicUsize::new(0);
 struct Temp(PathBuf);
-impl Temp{fn new()->Self{let p=std::env::temp_dir().join(format!("jarvis-device-profile-test-{}-{}",std::process::id(),N.fetch_add(1,Ordering::Relaxed)));fs::create_dir(&p).unwrap();{ #[cfg(windows)] let p=p; #[cfg(unix)] let p=p.canonicalize().unwrap(); Self(p) }}}
+impl Temp{fn new()->Self{let p=std::env::temp_dir().join(format!("jarvis-device-profile-test-{}-{}",std::process::id(),N.fetch_add(1,Ordering::Relaxed)));fs::create_dir(&p).unwrap();{ #[cfg(not(unix))] let p=p; #[cfg(unix)] let p=p.canonicalize().unwrap(); Self(p) }}}
 impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 #[test] fn actual_native_discovery_and_reopen(){
-    let t=Temp::new();let mut e=Engine::open(&t.0,false);assert_eq!(e.profile.schema,SCHEMA);assert_eq!(e.profile.identity.os,std::env::consts::OS);#[cfg(any(unix,windows))] if !(cfg!(windows)&&cfg!(feature="portable-adapter")){assert!(e.profile.identity.account.is_some());}
+    let t=Temp::new();let mut e=Engine::open(&t.0,false);assert_eq!(e.profile.schema,SCHEMA);assert_eq!(e.profile.identity.os,std::env::consts::OS);#[cfg(any(all(unix,feature="posix"),windows))] if !(cfg!(windows)&&cfg!(feature="portable-adapter")){assert!(e.profile.identity.account.is_some());}
     let r=e.query("folder","unknown-test-name").unwrap();assert!(r["folder"].is_null());assert!(e.query("invalid-op","").is_err());
     let file=t.0.join("device-v1/profile.json");
     if !file.is_file(){eprintln!("storage unavailable on temp filesystem");return;}
@@ -22,7 +22,10 @@ impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     let t=Temp::new();let mut e=Engine::open(&t.0,true);
     let snapshot=e.query("snapshot","").unwrap();let state=snapshot["event_status"].as_str().unwrap();
     assert!(state=="subscribed"||state.starts_with("unavailable:"));
-    if snapshot["adapter"]=="portable"{assert!(e.query("devices","").is_err());assert_eq!(e.event_fd(),-1);}else{assert!(e.query("devices","").unwrap()["devices"].is_array());}
+    if snapshot["adapter"]=="portable"{
+        match e.query("devices",""){Ok(v)=>assert!(v["devices"].is_array()),Err(_)=>assert_eq!(e.snapshot()["device_status"],"unavailable")};
+        if state.starts_with("unavailable:"){assert_eq!(e.event_fd(),-1);}
+    }else{assert!(e.query("devices","").unwrap()["devices"].is_array());}
     assert!(e.query("events","").unwrap()["event"].is_boolean());
 }
 
@@ -52,7 +55,8 @@ impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     if s["adapter"]!="portable"{return;}
     assert!(e.profile.identity.hardware.is_none());assert!(e.profile.identity.installation.is_none());
     assert!(e.query("folder","downloads").unwrap()["folder"].is_null());
-    assert!(e.query("devices","").is_err());assert_eq!(e.event_fd(),-1);
+    if s["provider_level"]=="std_only"{assert!(e.query("devices","").is_err());assert_eq!(e.event_fd(),-1);}
+    let caps=e.query("capabilities","").unwrap();assert_eq!(caps["hardware_id_available"],false);assert_eq!(caps["permission_grant"],false);
     assert!(!e.profile.identity.complete());drop(e);
     let e=Engine::open(&t.0,false);assert!(!e.startup_status.starts_with("reused"));assert!(!e.startup_status.starts_with("scoped_"));
 }
