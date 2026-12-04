@@ -1,0 +1,189 @@
+name: JARVIS Universal V2 Windows x64 package
+on:
+  push:
+    branches: [jarvis/universal-v2-windows-package]
+    paths: ['.github/workflows/device-profile-universal-package.yml', 'ci-native/**', 'ci-integration/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      PYTHONUTF8: '1'
+      JARVIS_DEVICE_PROFILE: '0'
+      JARVIS_AWARENESS: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Prepare complete application
+        shell: python
+        run: |
+          import zipfile, shutil, stat, pathlib, subprocess
+          from pathlib import Path, PurePosixPath
+          root=Path("package/JARVIS")
+          prefix="jarvis_r10_local_routing_repaired/r7_impl/"
+          count=0
+          with zipfile.ZipFile("jarvis_r10_local_routing_repaired (2).zip") as archive:
+              for info in archive.infolist():
+                  if info.is_dir() or not info.filename.startswith(prefix): continue
+                  rel=PurePosixPath(info.filename[len(prefix):])
+                  if not rel.parts or rel.is_absolute() or ".." in rel.parts or any(":" in p or chr(92) in p for p in rel.parts): raise ValueError("unsafe archive path")
+                  if stat.S_ISLNK(info.external_attr >> 16): raise ValueError("archive symlink")
+                  if info.file_size > 32*1024*1024: raise ValueError("oversized entry")
+                  if any(p in {".git","__pycache__",".pytest_cache",".venv","target"} for p in rel.parts): continue
+                  if rel.name in {".env","secrets.json","profile.json","jarvis.db"} or rel.suffix.lower() in {".pyc",".sqlite",".db",".pem",".key"}: continue
+                  target=root.joinpath(*rel.parts)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(archive.read(info))
+                  count+=1
+          assert count>400
+          shutil.copytree("ci-native",root/"native/device_profile")
+          shutil.copyfile("ci-integration/core/device_profile.py",root/"core/device_profile.py")
+          shutil.copyfile("ci-integration/tests/test_device_profile_bridge.py",root/"tests/test_device_profile_bridge.py")
+          script=root/"native/device_profile/verification/measure_device_profile.py"
+          script.parent.mkdir(parents=True,exist_ok=True)
+          shutil.copyfile("ci-integration/measure_device_profile.py",script)
+          patch=Path("ci-integration/jarvis.patch")
+          patch.write_bytes(patch.read_bytes().replace(b"\r\n",b"\n"))
+          subprocess.run(["git","-c","core.autocrlf=false","apply","--directory=package/JARVIS",str(patch)],check=True)
+          print("Original application files:",count)
+      - name: Native tests and locked Windows x64 release
+        working-directory: package/JARVIS/native/device_profile
+        run: |
+          rustc -vV
+          cargo generate-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install locked project dependencies
+        working-directory: package/JARVIS
+        shell: bash
+        run: |
+          python -m pip install uv
+          uv sync --locked
+      - name: Compare application regression tests against prior Rust release
+        shell: python
+        run: |
+          import os, sys, pathlib, subprocess, json, shutil, tempfile, xml.etree.ElementTree as ET
+          from pathlib import Path
+          root=Path("package/JARVIS").resolve()
+          native=root/"native/device_profile"
+          bin_dir=native/"bin"
+          bin_dir.mkdir(exist_ok=True)
+          dll=bin_dir/"jarvis_device_profile.dll"
+          shutil.copyfile(native/"target/release/jarvis_device_profile.dll",dll)
+          py=root/".venv/Scripts/python.exe"
+          # Both test runs use the same project, Python dependencies, and isolated state.
+          # Only the DLL differs; existing tests default to legacy mode unless they explicitly enable the bridge.
+          base=Path("baseline").resolve()
+          base.mkdir()
+          import io,zipfile
+          z=subprocess.check_output(["git","archive","--format=zip","fd314d440178e51f2f13e5d3e894b0572856fc1c","ci-native"])
+          with zipfile.ZipFile(io.BytesIO(z)) as a:a.extractall(base)
+          subprocess.run(["cargo","build","--release"],cwd=base/"ci-native",check=True)
+          old_dll=base/"ci-native/target/release/jarvis_device_profile.dll"
+          def run(label,library):
+              dest=base/(label+".xml")
+              with tempfile.TemporaryDirectory(prefix="jarvis-ci-state-") as state:
+                  env=dict(os.environ,JARVIS_DEVICE_PROFILE="0",JARVIS_AWARENESS="0",JARVIS_STATE_DIR=state,JARVIS_DEVICE_PROFILE_LIB=str(library))
+                  r=subprocess.run([str(py),"-m","pytest","-q","--tb=short","--junitxml",str(dest)],cwd=root,env=env,timeout=650)
+              if not dest.exists():raise RuntimeError("No test report: "+label)
+              tree=ET.parse(dest)
+              cases={}
+              for t in tree.findall(".//testcase"):
+                  key=t.get("classname","")+"::"+t.get("name","")
+                  cases[key]="failed" if t.find("failure") is not None or t.find("error") is not None else "skipped" if t.find("skipped") is not None else "passed"
+              if r.returncode not in (0,1) or not cases:raise RuntimeError("Invalid pytest run: "+label+str(r.returncode))
+              return cases
+          before=run("baseline",old_dll)
+          after=run("universal_v2",dll)
+          regressions=sorted(k for k,v in after.items() if v=="failed" and before.get(k)!="failed")
+          missing=sorted(set(before)-set(after))
+          report={"baseline":{v:list(before.values()).count(v) for v in ["passed","failed","skipped"]},"universal_v2":{v:list(after.values()).count(v) for v in ["passed","failed","skipped"]},"baseline_failures":sorted(k for k,v in before.items() if v=="failed"),"v2_failures":sorted(k for k,v in after.items() if v=="failed"),"new_failures":regressions,"missing_tests":missing,"mode":"legacy default; separately verify enabled Rust path"}
+          print(json.dumps(report,ensure_ascii=False))
+          (root/"REGRESSION_REPORT.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+          assert not regressions and not missing,report
+      - name: Install system Python test dependencies for direct ABI check
+        run: python -m pip install pytest==8.3.5 Send2Trash==1.8.3 psutil==7.0.0
+      - name: Verify packaged DLL and assemble release
+        shell: python
+        run: |
+          import ctypes, hashlib, json, os, pathlib, shutil, struct, subprocess, sys, tempfile
+          from pathlib import Path
+          root=Path("package/JARVIS").resolve()
+          native=root/"native/device_profile"
+          bin_dir=native/"bin"
+          bin_dir.mkdir(exist_ok=True)
+          dll=bin_dir/"jarvis_device_profile.dll"
+          shutil.copyfile(native/"target/release/jarvis_device_profile.dll",dll)
+          shutil.copyfile(native/"target/release/jarvis-device-profile.exe",bin_dir/"jarvis-device-profile.exe")
+          data=dll.read_bytes()
+          assert data[:2]==b"MZ"
+          pe=struct.unpack_from("<I",data,60)[0]
+          assert data[pe:pe+4]==b"PE\0\0" and struct.unpack_from("<H",data,pe+4)[0]==0x8664
+          sys.path.insert(0,str(root))
+          from core.device_profile import DeviceProfile, _library_path
+          assert _library_path()==dll
+          with tempfile.TemporaryDirectory(prefix="jarvis-package-") as state:
+              for _ in range(2):
+                  dp=DeviceProfile(Path(state).resolve(),listen=False)
+                  try:
+                      result=dp.query("snapshot")
+                      assert result["profile"]["schema"]==1
+                      assert result["adapter"]=="native" and result["provider_level"]=="native"
+                      caps=dp.query("capabilities")
+                      assert caps["adapter"]=="native" and caps["permission_grant"] is False
+                      assert dp.query("mounts")["mounts"]
+                      assert dp.query("hardware")["hardware"]["logical_cpus_available"]>0
+                      assert dp.folder("home") is not None
+                  finally: dp.close()
+              assert (Path(state)/"device-v1/profile.json").is_file()
+          subprocess.run([sys.executable,"-m","pytest","-q","--tb=short","tests/test_device_profile_bridge.py"],cwd=root,check=True)
+          # Actual application file routing, not a test double. Do not inspect or mutate personal files.
+          with tempfile.TemporaryDirectory(prefix="jarvis-enabled-") as state:
+              env=dict(os.environ,JARVIS_DEVICE_PROFILE="1",JARVIS_AWARENESS="0",JARVIS_STATE_DIR=state)
+              code="from core import device_profile as dp; from core.awareness import _known_folders as kf; from actions import file_controller as fc; from pathlib import Path; s=dp.start(); assert s['adapter']=='native'; assert dp.get().query('capabilities')['provider_level']=='native'; p=kf.folder('downloads'); assert p is not None and fc._resolve_path('downloads/ci-probe.txt')==p/'ci-probe.txt'; dp.close(); assert (Path(__import__('os').environ['JARVIS_STATE_DIR'])/'device-v1/profile.json').is_file(); print('LIVE_INTEGRATION_OK')"
+              subprocess.run([str(root/".venv/Scripts/python.exe"),"-c",code],cwd=root,env=env,check=True)
+          shutil.rmtree(root/".venv")
+          subprocess.run([sys.executable,"native/device_profile/verification/measure_device_profile.py","--project",".","--runs","100"],cwd=root,check=True)
+          shutil.rmtree(native/"target")
+          for p in list(root.rglob("__pycache__")): shutil.rmtree(p,ignore_errors=True)
+          for p in list(root.rglob(".pytest_cache")): shutil.rmtree(p,ignore_errors=True)
+          (root/"START_JARVIS.cmd").write_text('@echo off\ncd /d "%~dp0"\nset "JARVIS_DEVICE_PROFILE=1"\nset "JARVIS_AWARENESS=0"\nuv run --locked python main.py\nif errorlevel 1 pause\n',encoding="ascii")
+          (root/"START_HERE_RU.txt").write_text("JARVIS Windows x64 (Python 3.12 x64)\n\n1. Extract the entire archive to a local folder.\n2. Install Python 3.12 x64 and uv if missing.\n3. Open PowerShell in the JARVIS folder: uv sync --locked\n4. Optional browser support: uv run playwright install chromium\n5. Run START_JARVIS.cmd (enables Rust profile; disables legacy awareness watchers).\n6. Enter your Gemini API key when requested. The Rust profile itself is offline.\nRust installation is not needed.\nExisting state: %USERPROFILE%\\.jarvis (back up before upgrading).\n",encoding="utf-8")
+          meta={"commit":os.environ["GITHUB_SHA"],"native_source_revision":"0c0d8e72b5d6709d9ef9283f9bd73f056f66a88e","edition":"Universal V2","platform":"windows-x86_64","dll_bytes":len(data),"dll_sha256":hashlib.sha256(data).hexdigest(),"bridge_tests":"passed","packaged_dll_smoke":"passed"}
+          (root/"WINDOWS_BUILD.json").write_text(json.dumps(meta,indent=2),encoding="utf-8")
+          print(json.dumps(meta))
+      - name: Verify archive inventory and clean state
+        shell: python
+        run: |
+          from pathlib import Path
+          import hashlib,json
+          root=Path("package/JARVIS")
+          files=[p for p in root.rglob("*") if p.is_file()]
+          assert not (root/".venv").exists()
+          assert not any(p.name in {".env","jarvis.db","profile.json","STATE.json"} or p.suffix in {".pyc",".key",".pem"} for p in files)
+          for name in ["portable.rs","linux_kernel.rs","mountinfo.rs","windows.rs","linux.rs","macos.rs"]:
+              assert (root/"native/device_profile/src/platform"/name).is_file()
+          print("Final files",len(files))
+      - name: Upload complete Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS-Universal-V2-Windows-x64
+          path: package/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 6
