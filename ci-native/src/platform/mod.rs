@@ -14,15 +14,18 @@ pub trait Platform {
     fn tools(mounts: &[Mount]) -> BTreeMap<String, Tool>;
     fn limitations() -> Vec<String>;
 }
-#[cfg(unix)] mod unix;
-#[cfg(target_os="linux")] mod linux;
-#[cfg(target_os="linux")] pub use linux::{Native, Events};
-#[cfg(target_os="windows")] mod windows;
-#[cfg(target_os="windows")] pub use windows::{Native, Events};
-#[cfg(target_os="macos")] mod macos;
-#[cfg(target_os="macos")] pub use macos::{Native, Events};
-#[cfg(not(any(target_os="linux", target_os="windows", target_os="macos")))]
-compile_error!("This JARVIS build has no adapter for the selected OS");
+#[cfg(all(unix,not(feature="portable-adapter"),any(target_os="linux",target_os="macos")))] mod unix;
+#[cfg(all(target_os="linux",not(feature="portable-adapter")))] mod linux;
+#[cfg(all(target_os="linux",not(feature="portable-adapter")))] pub use linux::{Native, Events};
+#[cfg(all(target_os="windows",not(feature="portable-adapter")))] mod windows;
+#[cfg(all(target_os="windows",not(feature="portable-adapter")))] pub use windows::{Native, Events};
+#[cfg(all(target_os="macos",not(feature="portable-adapter")))] mod macos;
+#[cfg(all(target_os="macos",not(feature="portable-adapter")))] pub use macos::{Native, Events};
+#[cfg(any(feature="portable-adapter",not(any(target_os="linux",target_os="windows",target_os="macos"))))]
+mod portable;
+#[cfg(any(feature="portable-adapter",not(any(target_os="linux",target_os="windows",target_os="macos"))))]
+pub use portable::{Native,Events};
+pub const ADAPTER:&str=if cfg!(feature="portable-adapter")||!cfg!(any(target_os="linux",target_os="windows",target_os="macos")){"portable"}else{"native"};
 
 pub fn read_bounded(path: impl AsRef<Path>, limit: usize) -> io::Result<String> {
     let mut v = Vec::new(); File::open(path)?.take((limit+1) as u64).read_to_end(&mut v)?;
