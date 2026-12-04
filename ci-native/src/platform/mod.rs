@@ -14,22 +14,25 @@ pub trait Platform {
     fn tools(mounts: &[Mount]) -> BTreeMap<String, Tool>;
     fn limitations() -> Vec<String>;
 }
-#[cfg(all(unix,not(feature="portable-adapter"),any(target_os="linux",target_os="macos")))] mod unix;
-#[cfg(all(target_os="linux",not(feature="portable-adapter")))] mod linux;
-#[cfg(all(target_os="linux",not(feature="portable-adapter")))] pub use linux::{Native, Events};
+#[cfg(all(unix,not(feature="portable-adapter"),feature="native-unix-dirs",any(target_os="linux",target_os="macos")))] mod unix;
+#[cfg(all(target_os="linux",not(feature="portable-adapter"),feature="native-unix-dirs"))] mod linux;
+#[cfg(all(target_os="linux",not(feature="portable-adapter"),feature="native-unix-dirs"))] pub use linux::{Native, Events};
 #[cfg(all(target_os="windows",not(feature="portable-adapter")))] mod windows;
 #[cfg(all(target_os="windows",not(feature="portable-adapter")))] pub use windows::{Native, Events};
-#[cfg(all(target_os="macos",not(feature="portable-adapter")))] mod macos;
-#[cfg(all(target_os="macos",not(feature="portable-adapter")))] pub use macos::{Native, Events};
-#[cfg(any(feature="portable-adapter",not(any(target_os="linux",target_os="windows",target_os="macos"))))]
+#[cfg(all(target_os="macos",not(feature="portable-adapter"),feature="native-unix-dirs"))] mod macos;
+#[cfg(all(target_os="macos",not(feature="portable-adapter"),feature="native-unix-dirs"))] pub use macos::{Native, Events};
+#[cfg(any(feature="portable-adapter",all(any(target_os="linux",target_os="macos"),not(feature="native-unix-dirs")),not(any(target_os="linux",target_os="windows",target_os="macos"))))]
 mod portable;
-#[cfg(any(feature="portable-adapter",not(any(target_os="linux",target_os="windows",target_os="macos"))))]
+#[cfg(any(feature="portable-adapter",all(any(target_os="linux",target_os="macos"),not(feature="native-unix-dirs")),not(any(target_os="linux",target_os="windows",target_os="macos"))))]
 pub use portable::{Native,Events};
 #[cfg(any(target_os="linux",target_os="android",feature="portable-adapter",not(any(target_os="windows",target_os="macos"))))]
 mod mountinfo;
 #[cfg(any(target_os="linux",target_os="android",feature="portable-adapter",not(any(target_os="windows",target_os="macos"))))]
 use mountinfo::parse_mountinfo;
-pub const ADAPTER:&str=if cfg!(feature="portable-adapter")||!cfg!(any(target_os="linux",target_os="windows",target_os="macos")){"portable"}else{"native"};
+#[cfg(all(feature="posix",any(target_os="linux",target_os="android")))]
+mod linux_kernel;
+pub const ADAPTER:&str=if cfg!(any(feature="portable-adapter",all(any(target_os="linux",target_os="macos"),not(feature="native-unix-dirs")),not(any(target_os="linux",target_os="windows",target_os="macos")))){"portable"}else{"native"};
+pub const PROVIDER_LEVEL:&str=if ADAPTER.as_bytes()[0]==b'n'{"native"}else if cfg!(all(unix,feature="posix")){"posix"}else{"std_only"};
 
 pub fn read_bounded(path: impl AsRef<Path>, limit: usize) -> io::Result<String> {
     let mut v = Vec::new(); File::open(path)?.take((limit+1) as u64).read_to_end(&mut v)?;
