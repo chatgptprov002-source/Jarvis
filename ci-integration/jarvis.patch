@@ -1,0 +1,142 @@
+--- a/main.py
++++ b/main.py
+@@ -1475,6 +1475,15 @@
+             print(f"[Перебивание] датчик не запущен: {type(exc).__name__}: {exc}")
+         threading.Thread(target=self._reminder_checker_loop, daemon=True).start()
+ 
++        # Rust device profile: opt-in, local and in-process, no polling thread.
++        try:
++            from core import device_profile as _device_profile
++            _dp = _device_profile.start()
++            if _dp is not None:
++                print(f"[DeviceProfile] {_dp.get('startup_status', 'unknown')}")
++        except Exception as _dp_e:
++            print(f"[DeviceProfile] unavailable: {type(_dp_e).__name__}")
++
+         # Ambient system-awareness layer (read-only). Soft-guarded: if disabled
+         # via feature flag or its OS deps are missing, start() is a no-op and
+         # Jarvis behaves exactly as before.
+@@ -3626,6 +3635,13 @@
+         """
+         print("[JARVIS] 🚀 Runtime starting")
+ 
++        # Attach native device wakeups to the existing event loop, not a poller.
++        try:
++            from core import device_profile as _device_profile
++            _device_profile.attach_loop(asyncio.get_running_loop())
++        except Exception as _dp_e:
++            print(f"[DeviceProfile] event integration unavailable: {type(_dp_e).__name__}")
++
+         # Живой прогон без интернета (11.08.2026): на каждую из семи попыток
+         # в окно падало двадцать строк трассировки из websockets: она зовёт
+         # своё же поле recv_messages при уборке недостроенного соединения.
+--- a/core/awareness/_known_folders.py
++++ b/core/awareness/_known_folders.py
+@@ -62,7 +62,15 @@
+     pictures/music/videos). None for an unknown name. Never raises — falls back to
+     home/<Name> when the API cannot answer.
+     """
+-    spec = _FOLDERS.get((name or "").strip().lower())
++    from core import device_profile
++    normalized = (name or "").strip().lower()
++    if device_profile.enabled():
++        # In native mode an unavailable folder is unknown, not a guessed home path.
++        try:
++            return device_profile.resolve_folder(normalized)
++        except device_profile.DeviceProfileError:
++            return None
++    spec = _FOLDERS.get(normalized)
+     if spec is None:
+         return None
+     guid, home_sub = spec
+--- a/actions/file_controller.py
++++ b/actions/file_controller.py
+@@ -2,6 +2,7 @@
+ # File management — create, delete, move, rename, list, find, organize
+ 
+ import hashlib
++import os
+ import shutil
+ from pathlib import Path
+ from datetime import datetime
+@@ -364,13 +365,24 @@
+         return None
+ 
+ 
++def _resolved_personal(name: str) -> Path:
++    """No home/name guessing when native discovery has been enabled."""
++    p = _known_folder(name)
++    if p is not None:
++        return p
++    from core import device_profile
++    if device_profile.enabled():
++        raise FileNotFoundError(f"Personal folder {name!r} could not be resolved by the OS")
++    return Path.home() / name.capitalize()
++
++
+ def _get_desktop() -> Path:
+     """Returns desktop path — works on Windows, Mac, Linux."""
+-    return _known_folder("desktop") or (Path.home() / "Desktop")
++    return _resolved_personal("desktop")
+ 
+ 
+ def _get_downloads() -> Path:
+-    return _known_folder("downloads") or (Path.home() / "Downloads")
++    return _resolved_personal("downloads")
+ 
+ 
+ def _resolve_path(raw: str) -> Path:
+@@ -383,16 +395,17 @@
+     raw = (raw or "").strip()
+     lower = raw.lower()
+     if lower == "home":
+-        return Path.home()
++        from core import device_profile
++        return _resolved_personal("home") if device_profile.enabled() else Path.home()
+     if lower in _KNOWN_FOLDER_NAMES:
+-        return _known_folder(lower) or (Path.home() / lower.capitalize())
++        return _resolved_personal(lower)
+ 
+     # Shortcut + subpath, e.g. "documents/Мои сочинения", "desktop\\proj\\sub" →
+     # resolve the subpath INSIDE the real known folder (not a cwd-relative path).
+     norm = raw.replace("\\", "/")
+     head, sep, tail = norm.partition("/")
+     if sep and head.lower() in _KNOWN_FOLDER_NAMES:
+-        base = _known_folder(head.lower()) or (Path.home() / head.capitalize())
++        base = _resolved_personal(head.lower())
+         parts = [s for s in tail.split("/") if s]
+         return base.joinpath(*parts) if parts else base
+ 
+@@ -401,7 +414,7 @@
+         # A bare/relative name must NEVER resolve against the app's working
+         # directory — that silently buried files inside the project tree
+         # (issue 018). Anchor it to the Desktop, where users keep their folders.
+-        desktop = _known_folder("desktop") or (Path.home() / "Desktop")
++        desktop = _resolved_personal("desktop")
+         return desktop.joinpath(*[s for s in norm.split("/") if s])
+     return p
+ 
+@@ -432,8 +445,21 @@
+     roots: list[Path] = []
+     seen: set[str] = set()
+     for name in _KNOWN_FOLDER_NAMES:
+-        p = _known_folder(name) or (Path.home() / name.capitalize())
+-        key = str(p).lower()
++        try:
++            p = _resolved_personal(name)
++        except FileNotFoundError:
++            continue
++        # XDG may explicitly disable a special directory by mapping it to home.
++        # Never broaden write permission to the entire home or filesystem root.
++        from core import device_profile
++        if device_profile.enabled():
++            try:
++                resolved = p.resolve()
++                if resolved == Path.home().resolve() or resolved == Path(resolved.anchor):
++                    continue
++            except OSError:
++                continue
++        key = str(p).lower() if os.name == "nt" or not device_profile.enabled() else str(p)
+         if key not in seen:
+             seen.add(key)
+             roots.append(p)
