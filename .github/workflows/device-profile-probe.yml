@@ -1,0 +1,27 @@
+name: Device profile runner probe
+on:
+  push:
+    branches: [jarvis/device-profile-ci]
+    paths: ['.github/workflows/device-profile-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - name: Verify Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
+      - name: Compile and test a standalone Rust smoke test
+        shell: bash
+        run: |
+          printf '%s\n' '#[test] fn smoke() { assert_eq!(2 + 2, 4); }' > runner_probe.rs
+          rustc --test runner_probe.rs -o runner_probe
+          ./runner_probe
