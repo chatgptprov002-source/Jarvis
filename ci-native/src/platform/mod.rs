@@ -25,9 +25,7 @@ pub trait Platform {
 mod portable;
 #[cfg(any(feature="portable-adapter",all(any(target_os="linux",target_os="macos"),not(feature="native-unix-dirs")),not(any(target_os="linux",target_os="windows",target_os="macos"))))]
 pub use portable::{Native,Events};
-#[cfg(any(target_os="linux",target_os="android",feature="portable-adapter",not(any(target_os="windows",target_os="macos"))))]
 mod mountinfo;
-#[cfg(any(target_os="linux",target_os="android",feature="portable-adapter",not(any(target_os="windows",target_os="macos"))))]
 use mountinfo::parse_mountinfo;
 #[cfg(all(feature="posix",any(target_os="linux",target_os="android")))]
 mod linux_kernel;
