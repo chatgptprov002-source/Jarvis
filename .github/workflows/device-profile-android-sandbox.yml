@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   android-sandbox:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -18,7 +18,10 @@ jobs:
             ci-native
             ci-android
       - name: Install Android SDK build tools
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | head -n 1)"
+          test -x "$SDKMANAGER"
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
       - name: Build all four Android ABIs, exact Cargo test executables and two probe APKs
         run: python ci-android/verify.py build
       - name: Enable KVM
