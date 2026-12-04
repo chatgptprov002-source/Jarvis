@@ -1,0 +1,210 @@
+name: JARVIS universal platform validation
+on:
+  push:
+    branches: [jarvis/device-profile-universal]
+    paths: ['ci-native/**', '.github/workflows/device-profile-universal.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: universal-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install psutil==7.0.0
+      - name: Extract exact prior native source
+        shell: python
+        run: |
+          import io, zipfile, subprocess, pathlib
+          z=subprocess.check_output(["git","archive","--format=zip","fd314d440178e51f2f13e5d3e894b0572856fc1c","ci-native"])
+          with zipfile.ZipFile(io.BytesIO(z)) as a: a.extractall("baseline")
+      - name: Baseline release and measurements
+        working-directory: baseline/ci-native
+        shell: bash
+        run: |
+          cargo generate-lockfile
+          cargo build --release --locked
+          python ../../ci-native/verification/compare_metrics.py target/release baseline
+      - name: Updated native release and tests
+        working-directory: ci-native
+        shell: bash
+        run: |
+          cargo generate-lockfile
+          cargo test --release --locked
+          cargo build --release --locked
+          python verification/compare_metrics.py target/release updated
+      - name: Force universal adapter on a known host
+        working-directory: ci-native
+        shell: bash
+        run: |
+          cargo test --release --locked --features portable-adapter --target-dir target-portable
+          cargo build --release --locked --features portable-adapter --target-dir target-portable
+          python verification/compare_metrics.py target-portable/release portable
+  cross-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-linux-android, armv7-linux-androideabi, i686-linux-android, x86_64-linux-android, x86_64-unknown-freebsd, x86_64-unknown-netbsd, x86_64-pc-solaris, x86_64-unknown-illumos, riscv64gc-unknown-linux-gnu, powerpc64le-unknown-linux-gnu, i686-unknown-linux-gnu, s390x-unknown-linux-gnu, loongarch64-unknown-linux-gnu]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: ci-native
+      - name: Type-check target (not a runtime test)
+        working-directory: ci-native
+        run: |
+          rustup target add ${{ matrix.target }}
+          cargo check --target ${{ matrix.target }} --lib
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: ci-native
+      - name: Build Android binaries via NDK
+        working-directory: ci-native
+        run: |
+          rustup target add x86_64-linux-android aarch64-linux-android
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          test -d "$NDK"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android24-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          cargo build --release --target x86_64-linux-android
+          cargo test --release --target x86_64-linux-android --no-run
+          cargo build --release --target aarch64-linux-android
+      - name: Enable KVM for emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Execute on real Android userspace (emulator)
+        uses: reactivecircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: |
+            adb shell 'mkdir -p /data/local/tmp/jarvis-ci /data/local/tmp/jarvis-home'
+            adb push ci-native/target/x86_64-linux-android/release/jarvis-device-profile /data/local/tmp/jarvis-ci/dp
+            adb shell 'chmod 755 /data/local/tmp/jarvis-ci/dp; export HOME=/data/local/tmp/jarvis-home TMPDIR=/data/local/tmp/jarvis-ci; id -u; test "$(id -u)" != 0; /data/local/tmp/jarvis-ci/dp --state /data/local/tmp/jarvis-ci/state --bench 100'
+            for f in $(find ci-native/target/x86_64-linux-android/release/deps -maxdepth 1 -type f -perm -100 \( -name 'runtime-*' -o -name 'jarvis_device_profile-*' \)); do adb push "$f" /data/local/tmp/jarvis-ci/test; adb shell 'chmod 755 /data/local/tmp/jarvis-ci/test; export HOME=/data/local/tmp/jarvis-home TMPDIR=/data/local/tmp/jarvis-ci; /data/local/tmp/jarvis-ci/test' || exit 1; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Android-native
+          path: |
+            ci-native/target/x86_64-linux-android/release/libjarvis_device_profile.so
+            ci-native/target/aarch64-linux-android/release/libjarvis_device_profile.so
+          retention-days: 7
+  freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, sparse-checkout: ci-native}
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: pkg install -y rust
+          run: |
+            set -e
+            uname -srm
+            cd ci-native
+            rustc -vV
+            cargo test --release
+            cargo build --release
+            target/release/jarvis-device-profile --state /tmp/jarvis-ci-state --bench 100
+  openbsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, sparse-checkout: ci-native}
+      - uses: vmactions/openbsd-vm@v1
+        with:
+          usesh: true
+          prepare: pkg_add rust
+          run: |
+            set -e
+            uname -srm
+            cd ci-native
+            rustc -vV
+            cargo test --release
+            cargo build --release
+            target/release/jarvis-device-profile --state /tmp/jarvis-ci-state --bench 100
+  netbsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, sparse-checkout: ci-native}
+      - uses: vmactions/netbsd-vm@v1
+        with:
+          usesh: true
+          prepare: pkgin -y install rust
+          run: |
+            set -e
+            uname -srm
+            cd ci-native
+            rustc -vV
+            cargo test --release
+            cargo build --release
+            target/release/jarvis-device-profile --state /tmp/jarvis-ci-state --bench 100
+  solaris:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, sparse-checkout: ci-native}
+      - uses: vmactions/solaris-vm@d30dd6c228c8661ade859e36ead7660b9a62efcc
+        with:
+          usesh: true
+          prepare: pkg install developer/rust
+          run: |
+            set -e
+            uname -srm
+            cd ci-native
+            rustc -vV
+            cargo test --release
+            cargo build --release
+            target/release/jarvis-device-profile --state /tmp/jarvis-ci-state --bench 100
+  haiku:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, sparse-checkout: ci-native}
+      - uses: vmactions/haiku-vm@v1
+        with:
+          usesh: true
+          prepare: pkgman install -y rust_bin
+          run: |
+            set -e
+            uname -srm
+            cd ci-native
+            rustc -vV
+            cargo test --release
+            cargo build --release
+            target/release/jarvis-device-profile --state /tmp/jarvis-ci-state --bench 100
