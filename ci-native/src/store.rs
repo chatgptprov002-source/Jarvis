@@ -1,7 +1,7 @@
 use crate::{model::Profile,platform::err};
 use std::{fs::{self,File,OpenOptions},io::{self,Write,Read},path::{Path,PathBuf},sync::atomic::{AtomicUsize,Ordering}};
 const MAX:usize=4*1024*1024;
-static COUNTER:AtomicUsize=AtomicU64::new(0);
+static COUNTER:AtomicUsize=AtomicUsize::new(0);
 pub struct Store{dir:PathBuf,_lock:File}
 fn check_dir(path:&Path)->io::Result<()> {
     let md=fs::symlink_metadata(path)?;if !md.is_dir()||md.file_type().is_symlink(){return Err(err("profile directory is not a real directory"));}
