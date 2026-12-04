@@ -2,7 +2,7 @@ name: JARVIS Android real ABI and app sandbox
 on:
   push:
     branches: [jarvis/device-profile-universal-v2]
-    paths: ['ci-android/**', '.github/workflows/device-profile-android-sandbox.yml']
+    paths: ['ci-native/**', 'ci-android/**', '.github/workflows/device-profile-android-sandbox.yml']
   workflow_dispatch:
 permissions:
   contents: read
