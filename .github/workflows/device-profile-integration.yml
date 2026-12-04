@@ -1,0 +1,72 @@
+name: JARVIS Python integration and resource metrics
+on:
+  push:
+    branches: [jarvis/device-profile-ci]
+    paths: ['ci-native/**', 'ci-integration/**', '.github/workflows/device-profile-integration.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      PYTHONUTF8: '1'
+      JARVIS_DEVICE_PROFILE: '0'
+      JARVIS_AWARENESS: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare isolated JARVIS source
+        shell: python
+        run: |
+          import zipfile, shutil, pathlib, stat
+          from pathlib import Path, PurePosixPath
+          root=Path("ci-work/r7_impl")
+          prefix="jarvis_r10_local_routing_repaired/r7_impl/"
+          count=0
+          with zipfile.ZipFile("jarvis_r10_local_routing_repaired (2).zip") as archive:
+              for info in archive.infolist():
+                  if info.is_dir() or not info.filename.startswith(prefix): continue
+                  rel=PurePosixPath(info.filename[len(prefix):])
+                  if not rel.parts or rel.is_absolute() or ".." in rel.parts or any(":" in p or chr(92) in p for p in rel.parts): raise ValueError("unsafe archive path")
+                  if stat.S_ISLNK(info.external_attr >> 16): raise ValueError("archive symlink")
+                  if info.file_size > 32*1024*1024: raise ValueError("oversized entry")
+                  if rel.suffix != ".py": continue
+                  target=root.joinpath(*rel.parts)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(archive.read(info))
+                  count+=1
+          assert count>0
+          shutil.copytree("ci-native",root/"native/device_profile")
+          shutil.copyfile("ci-integration/core/device_profile.py",root/"core/device_profile.py")
+          shutil.copyfile("ci-integration/tests/test_device_profile_bridge.py",root/"tests/test_device_profile_bridge.py")
+          script=root/"native/device_profile/verification/measure_device_profile.py"
+          script.parent.mkdir(parents=True,exist_ok=True)
+          shutil.copyfile("ci-integration/measure_device_profile.py",script)
+      - name: Apply integration patch
+        run: git apply --directory=ci-work/r7_impl ci-integration/jarvis.patch
+      - name: Build release library
+        working-directory: ci-work/r7_impl/native/device_profile
+        run: cargo build --release
+      - name: Install test dependencies
+        run: python -m pip install pytest==8.3.5 Send2Trash==1.8.3 psutil==7.0.0
+      - name: Run Python bridge regression tests
+        working-directory: ci-work/r7_impl
+        run: python -m pytest -q --tb=short tests/test_device_profile_bridge.py
+      - name: Real Python to Rust resource measurements
+        working-directory: ci-work/r7_impl
+        run: python native/device_profile/verification/measure_device_profile.py --project . --runs 100
