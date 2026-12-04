@@ -1,5 +1,5 @@
 use super::*;
-use std::{ffi::c_void,mem::{size_of,zeroed},os::windows::ffi::OsStrExt,ptr::{null,null_mut}};
+use std::{ffi::c_void,mem::{size_of,zeroed},ptr::{null,null_mut}};
 type Handle=*mut c_void;
 #[repr(C)] struct Guid {d1:u32,d2:u16,d3:u16,d4:[u8;8]}
 fn guid(s:&str)->Option<Guid>{let b=normalize_uuid(s)?;let n=u128::from_str_radix(&b,16).ok()?;Some(Guid{d1:(n>>96) as u32,d2:(n>>80) as u16,d3:(n>>64) as u16,d4:(n as u64).to_be_bytes()})}
@@ -12,6 +12,7 @@ fn guid(s:&str)->Option<Guid>{let b=normalize_uuid(s)?;let n=u128::from_str_radi
     fn GetNativeSystemInfo(s:*mut SystemInfo); fn GlobalMemoryStatusEx(s:*mut MemoryStatus)->i32;
     fn GetWindowsDirectoryW(buf:*mut u16,size:u32)->u32;fn GetSystemDirectoryW(buf:*mut u16,size:u32)->u32;
     fn GetLogicalDrives()->u32; fn GetDriveTypeW(root:*const u16)->u32;
+    fn GetVolumeInformationW(root:*const u16,label:*mut u16,label_size:u32,serial:*mut u32,max_component:*mut u32,flags:*mut u32,filesystem:*mut u16,filesystem_size:u32)->i32;
     fn GetDiskFreeSpaceExW(path:*const u16,available:*mut u64,total:*mut u64,free:*mut u64)->i32;
     fn FindFirstVolumeW(name:*mut u16,size:u32)->Handle; fn FindNextVolumeW(h:Handle,name:*mut u16,size:u32)->i32; fn FindVolumeClose(h:Handle)->i32;
     fn GetVolumePathNamesForVolumeNameW(name:*const u16,paths:*mut u16,len:u32,needed:*mut u32)->i32;
@@ -72,7 +73,15 @@ fn known(name:&str)->Option<Folder>{
 }
 fn multi(buf:&[u16])->Vec<String>{buf.split(|&b|b==0).take_while(|x|!x.is_empty()).filter_map(decode).collect()}
 fn volume_paths(volume:&[u16])->Vec<String>{unsafe{let mut b=vec![0u16;1024];let mut n=0;let mut rc=GetVolumePathNamesForVolumeNameW(volume.as_ptr(),b.as_mut_ptr(),b.len() as u32,&mut n);if rc==0&&n>1024&&n<=131072{b.resize(n as usize,0);rc=GetVolumePathNamesForVolumeNameW(volume.as_ptr(),b.as_mut_ptr(),b.len() as u32,&mut n);}if rc==0{vec![]}else{multi(&b)}}}
-fn mount(path:String,id:String)->Mount{let w=wide(&path);let t=unsafe{GetDriveTypeW(w.as_ptr())};let kind=match t{2=>"removable",3=>"fixed",4=>"network",5=>"optical",6=>"ramdisk",_=>"unknown"};Mount{id,path,filesystem:None,kind:kind.into(),read_only:None,automatic_space_safe:t==3||t==6,space_at_inventory:None}}
+fn mount(path:String,id:String)->Mount{
+    let w=wide(&path);let t=unsafe{GetDriveTypeW(w.as_ptr())};
+    let kind=match t{2=>"removable",3=>"fixed",4=>"network",5=>"optical",6=>"ramdisk",_=>"unknown"};
+    let (filesystem,read_only)=if t==3||t==6{unsafe{
+        let mut fs=[0u16;256];let mut flags=0u32;
+        if GetVolumeInformationW(w.as_ptr(),null_mut(),0,null_mut(),null_mut(),&mut flags,fs.as_mut_ptr(),fs.len() as u32)!=0{(decode(&fs),Some(flags&0x00080000!=0))}else{(None,None)}
+    }}else{(None,None)};
+    Mount{id,path,filesystem,kind:kind.into(),read_only,automatic_space_safe:t==3||t==6,space_at_inventory:None}
+}
 #[repr(C)] struct DisplayDevice {size:u32,name:[u16;32],description:[u16;128],flags:u32,id:[u16;128],key:[u16;128]}
 #[link(name="user32")] extern "system" {fn EnumDisplayDevicesW(device:*const u16,index:u32,info:*mut DisplayDevice,flags:u32)->i32;}
 fn graphics()->Vec<String>{unsafe{let mut v=Vec::new();for i in 0..64 {let mut d:DisplayDevice=zeroed();d.size=size_of::<DisplayDevice>() as u32;if EnumDisplayDevicesW(null(),i,&mut d,0)==0{break;}if let Some(name)=decode(&d.description){v.push(name);}}v.sort();v.dedup();v}}
@@ -104,7 +113,7 @@ impl Platform for Native{
     fn space(m:&Mount)->io::Result<Space>{if !m.automatic_space_safe && m.kind!="removable"{return Err(err("capacity deferred for remote, optical or unknown drive"));}unsafe{let mut a=0;let mut t=0;let mut f=0;let p=wide(&m.path);if GetDiskFreeSpaceExW(p.as_ptr(),&mut a,&mut t,&mut f)==0{return Err(io::Error::last_os_error());}Ok(Space{total_bytes:t,available_to_user_bytes:a})}}
     fn tools(mounts:&[Mount])->BTreeMap<String,Tool>{let mut fixed=Vec::new();if let Some(p)=system_dir(false){fixed.push(PathBuf::from(p));}if let Some(p)=known("applications"){fixed.push(PathBuf::from(p.path).join("Everything"));}let mut tools=find_tools(&["Everything.exe","es.exe","where.exe","SearchIndexer.exe"],&fixed,mounts);
         for key in [hkcu(),hklm()]{if let Some(p)=reg_string(key,"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Everything.exe",""){if let Some(parent)=Path::new(&p).parent(){tools.extend(find_tools(&["Everything.exe"],&[parent.to_owned()],mounts));}}}tools}
-    fn limitations()->Vec<String>{vec!["SMBIOS and MachineGuid can be cloned; no cryptographic device attestation".into(),"Volume labels/filesystem and ACL details are not inventoried; mapped drives and portable device interfaces do not imply filesystem access".into(),"Everything executable detection is not index readiness".into(),"GPU display adapter names only, no VRAM; full application catalog and WPD/MTP file access not implemented".into()]}
+    fn limitations()->Vec<String>{vec!["SMBIOS and MachineGuid can be cloned; no cryptographic device attestation".into(),"Fixed-volume filesystem and read-only flags are queried; labels and full ACL details are not inventoried; mapped drives and portable device interfaces do not imply filesystem access".into(),"Everything executable detection is not index readiness".into(),"GPU display adapter names only, no VRAM; full application catalog and WPD/MTP file access not implemented".into()]}
 }
 #[repr(C,align(8))] struct NotifyFilter{size:u32,flags:u32,kind:u32,reserved:u32,union_data:[u16;200]}
 extern "system" fn notify(_:Handle,context:*mut c_void,_action:u32,_data:*const c_void,_size:u32)->u32{if !context.is_null(){unsafe{(&*(context as *const EventState)).notify();}}0}
@@ -113,6 +122,6 @@ impl Events{
     pub fn new()->io::Result<Self>{let mut dirty=Box::new(EventState::new());let filter=NotifyFilter{size:size_of::<NotifyFilter>() as u32,flags:1,kind:0,reserved:0,union_data:[0;200]};let mut h=null_mut();let rc=unsafe{CM_Register_Notification(&filter,(&mut *dirty as *mut EventState).cast(),notify,&mut h)};if rc!=0{return Err(err("CM_Register_Notification failed"));}Ok(Self{handle:h as usize,dirty})}
     pub fn fd(&self)->i64{-1}
     pub fn set_wake(&self,cb:Option<extern "C" fn()>){self.dirty.set_wake(cb)}
-    pub fn drain(&mut self)->bool{self.dirty.drain()}
+    pub fn drain(&mut self)->EventBatch{self.dirty.drain()}
 }
 impl Drop for Events{fn drop(&mut self){self.dirty.set_wake(None);let rc=unsafe{CM_Unregister_Notification(self.handle as Handle)};if rc!=0{let old=std::mem::replace(&mut self.dirty,Box::new(EventState::new()));std::mem::forget(old);}}}

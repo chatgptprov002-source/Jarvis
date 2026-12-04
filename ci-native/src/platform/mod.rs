@@ -9,6 +9,7 @@ pub trait Platform {
     fn folder_access(path:&str) -> Access;
     fn mounts() -> io::Result<Vec<Mount>>;
     fn devices() -> io::Result<Vec<Device>>;
+    fn resolve_device_hint(_hint:&DeviceHint)->io::Result<Option<Device>>{Err(err("targeted lookup unsupported"))}
     fn space(mount: &Mount) -> io::Result<Space>;
     fn tools(mounts: &[Mount]) -> BTreeMap<String, Tool>;
     fn limitations() -> Vec<String>;
@@ -57,24 +58,36 @@ pub fn find_tools(names: &[&str], fixed: &[PathBuf], mounts: &[Mount]) -> BTreeM
     result
 }
 
+/// Bounded coalesced device hints; lost events trigger reconciliation.
+#[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub struct DeviceHint{pub category:&'static str,pub key:String,pub id:String}
+#[derive(Default,Debug)]
+pub struct EventBatch{pub mounts:bool,pub full_devices:bool,pub hints:std::collections::BTreeSet<DeviceHint>}
+impl EventBatch{
+    pub fn full()->Self{Self{mounts:true,full_devices:true,hints:Default::default()}}
+    pub fn has_events(&self)->bool{self.mounts||self.full_devices||!self.hints.is_empty()}
+    pub fn push(&mut self,h:DeviceHint){if !self.full_devices{self.hints.insert(h);if self.hints.len()>128{self.hints.clear();self.full_devices=true;}}}
+    pub fn merge(&mut self,b:Self){self.mounts|=b.mounts;self.full_devices|=b.full_devices;if self.full_devices{self.hints.clear();}else{for h in b.hints{self.push(h);}}}
+}
 /// OS-managed callback state. Wakeup must remain valid until the native handle is closed.
 #[cfg(any(windows,target_os="macos"))]
 pub struct EventState {
-    dirty: std::sync::atomic::AtomicBool,
+    pending: std::sync::Mutex<EventBatch>,
     wake: std::sync::Mutex<Option<extern "C" fn()>>,
 }
 #[cfg(any(windows,target_os="macos"))]
 impl EventState {
-    pub fn new()->Self { Self{dirty:std::sync::atomic::AtomicBool::new(false),wake:std::sync::Mutex::new(None)} }
-    pub fn notify(&self) {
-        use std::sync::atomic::Ordering;
-        if !self.dirty.swap(true,Ordering::AcqRel) { self.wakeup(); }
+    pub fn new()->Self { Self{pending:std::sync::Mutex::new(EventBatch::default()),wake:std::sync::Mutex::new(None)} }
+    pub fn notify(&self){self.notify_batch(EventBatch::full());}
+    pub fn notify_batch(&self,batch:EventBatch){
+        if !batch.has_events(){return;}
+        let wake=if let Ok(mut p)=self.pending.lock(){let wake=!p.has_events();p.merge(batch);wake}else{false};
+        if wake{self.wakeup();}
     }
-    pub fn drain(&self)->bool { self.dirty.swap(false,std::sync::atomic::Ordering::AcqRel) }
-    pub fn set_wake(&self,cb:Option<extern "C" fn()>) {
-        use std::sync::atomic::Ordering;
+    pub fn drain(&self)->EventBatch{self.pending.lock().map(|mut p|std::mem::take(&mut *p)).unwrap_or_else(|_|EventBatch::full())}
+    pub fn set_wake(&self,cb:Option<extern "C" fn()>){
         if let Ok(mut wake)=self.wake.lock(){*wake=cb;}
-        if cb.is_some()&&self.dirty.load(Ordering::Acquire){self.wakeup();}
+        if cb.is_some()&&self.pending.lock().map(|p|p.has_events()).unwrap_or(true){self.wakeup();}
     }
     fn wakeup(&self) {
         // Keep the callback alive until it returns. It may only enqueue work;

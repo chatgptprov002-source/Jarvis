@@ -17,3 +17,11 @@ impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 #[test] fn corrupt_cache_is_never_used(){let t=Temp::new();let e=Engine::open(&t.0,false);let file=t.0.join("device-v1/profile.json");if !file.is_file(){return;}drop(e);fs::write(&file,b"{invalid").unwrap();let e=Engine::open(&t.0,false);assert_ne!(e.startup_status,"reused");assert_ne!(e.startup_status,"scoped_reuse_hardware_unverified");}
 #[test] fn future_schema_not_overwritten(){let t=Temp::new();let e=Engine::open(&t.0,false);let file=t.0.join("device-v1/profile.json");if !file.is_file(){return;}drop(e);let future=b"{\"schema\":999,\"format\":\"future\"}";fs::write(&file,future).unwrap();let e=Engine::open(&t.0,false);assert_eq!(e.startup_status,"future_schema_memory_only");assert_eq!(fs::read(&file).unwrap(),future);}
 #[test] fn explicit_roots_not_permission_grants(){let t=Temp::new();let mut e=Engine::open(&t.0,false);let p=t.0.join("new-root");let arg=format!("projects\n{}",p.display());e.query("register_root",&arg).unwrap();assert!(!e.profile.user_roots["projects"].authoritative);assert!(!p.exists());assert!(e.query("register_root","bad\nrelative").is_err());e.query("unregister_root","projects").unwrap();assert!(e.profile.user_roots.is_empty());}
+
+#[test]fn real_event_subscription_and_device_query(){
+    let t=Temp::new();let mut e=Engine::open(&t.0,true);
+    let snapshot=e.query("snapshot","").unwrap();let state=snapshot["event_status"].as_str().unwrap();
+    assert!(state=="subscribed"||state.starts_with("unavailable:"));
+    assert!(e.query("devices","").unwrap()["devices"].is_array());
+    assert!(e.query("events","").unwrap()["event"].is_boolean());
+}

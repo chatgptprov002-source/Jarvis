@@ -3,7 +3,7 @@ pub mod model;
 mod platform;
 mod store;
 use model::*;
-use platform::{Native,Platform,Events};
+use platform::{Native,Platform,Events,DeviceHint};
 use serde_json::{json,Value};
 use std::{collections::BTreeMap,path::{Path,PathBuf},io,time::Instant,sync::Mutex,ffi::{CStr,CString,c_char}};
 
@@ -69,17 +69,33 @@ impl Engine{
     fn refresh_mounts(&mut self)->io::Result<usize>{
         let mut current=match Native::mounts(){Ok(v)=>v,Err(e)=>{self.mount_status="unavailable".into();return Err(e)}};
         let old=&self.profile.mounts;let mut changes=0;
-        for m in &mut current{if let Some(previous)=old.iter().find(|x|x.same_topology(m)){m.space_at_inventory=previous.space_at_inventory.clone();}else{changes+=1;}}
+        for m in &mut current{if let Some(previous)=old.iter().find(|x|x.same_topology(m)){m.space_at_inventory=previous.space_at_inventory.clone();}else{changes+=1;if m.automatic_space_safe{m.space_at_inventory=Native::space(m).ok();}}}
         changes+=old.iter().filter(|x|!current.iter().any(|m|m.same_topology(x))).count();
         if current!=self.profile.mounts{self.profile.mounts=current;self.dirty=true;}
         self.mount_status="observed".into();Ok(changes)
     }
     fn refresh_devices(&mut self)->io::Result<bool>{let current=match Native::devices(){Ok(v)=>v,Err(e)=>{self.device_status="unavailable".into();return Err(e)}};let changed=current!=self.profile.devices;if changed{self.profile.devices=current;self.dirty=true;}self.device_status="observed".into();Ok(changed)}
+    fn update_device_hint(&mut self,h:&DeviceHint)->io::Result<bool>{
+        let current=Native::resolve_device_hint(h)?;
+        let found=self.profile.devices.iter().position(|x|x.id==h.id);
+        let changed=match(found,current){
+            (Some(i),Some(d))=>{if self.profile.devices[i]==d{false}else{self.profile.devices[i]=d;true}},
+            (None,Some(d))=>{self.profile.devices.push(d);true},
+            (Some(i),None)=>{self.profile.devices.remove(i);true},
+            (None,None)=>false,
+        };
+        if changed{self.profile.devices.sort_by(|a,b|a.id.cmp(&b.id));self.dirty=true;}
+        if self.device_status!="observed"{self.device_status="partially_observed".into();}
+        Ok(changed)
+    }
     pub fn consume_events(&mut self)->Value{
-        let event=self.events.as_mut().is_some_and(Events::drain);
-        if !event{return json!({"event":false,"status":self.event_status});}
-        let mounts=self.refresh_mounts().map_err(|e|e.to_string());let devices=self.refresh_devices().map_err(|e|e.to_string());self.flush();
-        json!({"event":true,"mount_delta":mounts.ok(),"devices_changed":devices.ok(),"mount_status":self.mount_status,"device_status":self.device_status})
+        let b=self.events.as_mut().map(Events::drain).unwrap_or_default();
+        if !b.has_events(){return json!({"event":false,"status":self.event_status});}
+        let mounts=if b.mounts{self.refresh_mounts().ok()}else{None};
+        let mut full=b.full_devices;let mut targeted=0;let mut changed=false;
+        if !full{for h in &b.hints{match self.update_device_hint(h){Ok(c)=>{targeted+=1;changed|=c;},Err(_)=>{full=true;break;}}}}
+        let devices=if full{self.refresh_devices().ok().map(|c|c||changed)}else if targeted>0{Some(changed)}else{None};
+        self.flush();json!({"event":true,"mount_delta":mounts,"mounts_refreshed":mounts.is_some(),"devices_changed":devices,"devices_refreshed":full&&devices.is_some(),"targeted_device_queries":targeted,"mount_status":self.mount_status,"device_status":self.device_status})
     }
     /// Folder location is refreshed on EVERY explicit semantic lookup; no filesystem traversal.
     pub fn folder(&mut self,name:&str)->Option<Folder>{
@@ -101,8 +117,8 @@ impl Engine{
                 let access=if m.is_some_and(|m|m.automatic_space_safe){Native::folder_access(&f.path)}else{Access::unknown("remote_or_unclassified_deferred")};
                 self.flush();Ok(json!({"folder":f,"access":access,"permission_grant":false}))
             },
-            "mounts"=>{let event=self.consume_events();if event.get("event").and_then(Value::as_bool)!=Some(true)||self.mount_status!="observed"{self.refresh_mounts().map_err(|e|e.to_string())?;}self.flush();Ok(json!({"mounts":self.profile.mounts,"space_is_inventory_snapshot":true}))},
-            "devices"=>{let event=self.consume_events();if event.get("event").and_then(Value::as_bool)!=Some(true)||self.device_status!="observed"{self.refresh_devices().map_err(|e|e.to_string())?;}self.flush();Ok(json!({"devices":self.profile.devices}))},
+            "mounts"=>{let event=self.consume_events();if event.get("mounts_refreshed").and_then(Value::as_bool)!=Some(true){self.refresh_mounts().map_err(|e|e.to_string())?;}self.flush();Ok(json!({"mounts":self.profile.mounts,"space_is_inventory_snapshot":true}))},
+            "devices"=>{let event=self.consume_events();if event.get("devices_refreshed").and_then(Value::as_bool)!=Some(true){self.refresh_devices().map_err(|e|e.to_string())?;}self.flush();Ok(json!({"devices":self.profile.devices}))},
             "space"=>{self.refresh_mounts().map_err(|e|e.to_string())?;let m=self.profile.mounts.iter().find(|m|m.path==arg).ok_or("unknown mount; pass the exact current mount path")?;let value=Native::space(m).map_err(|e|e.to_string())?;self.flush();Ok(json!({"path":arg,"space":value,"live":true}))},
             "tools"=>{self.refresh_mounts().map_err(|e|e.to_string())?;let v=Native::tools(&self.profile.mounts);if v!=self.profile.tools{self.profile.tools=v;self.dirty=true;}self.flush();Ok(json!({"tools":self.profile.tools}))},
             "register_root"=>{
