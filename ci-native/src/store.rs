@@ -1,7 +1,7 @@
-use crate::{model::Profile,platform::{err,Native,Platform}};
-use std::{fs::{self,File,OpenOptions},io::{self,Write,Read},path::{Path,PathBuf},sync::atomic::{AtomicU64,Ordering}};
+use crate::{model::Profile,platform::err};
+use std::{fs::{self,File,OpenOptions},io::{self,Write,Read},path::{Path,PathBuf},sync::atomic::{AtomicUsize,Ordering}};
 const MAX:usize=4*1024*1024;
-static COUNTER:AtomicU64=AtomicU64::new(0);
+static COUNTER:AtomicUsize=AtomicU64::new(0);
 pub struct Store{dir:PathBuf,_lock:File}
 fn check_dir(path:&Path)->io::Result<()> {
     let md=fs::symlink_metadata(path)?;if !md.is_dir()||md.file_type().is_symlink(){return Err(err("profile directory is not a real directory"));}
@@ -43,11 +43,10 @@ fn acquire_lock(dir:&Path)->io::Result<File>{
     Ok(f)
 }
 impl Store{
-    pub fn new(state:&Path)->io::Result<Self>{
+    pub fn new(state:&Path,mounts:&[crate::model::Mount])->io::Result<Self>{
         if !state.is_absolute(){return Err(err("state directory must be absolute"));}
         // A portable/cache path on a remote filesystem is not an acceptable local state directory.
         // Mount table lookup does not scan file contents.
-        let mounts=Native::mounts()?;
         let mut mount=mounts.iter().filter(|m|state.starts_with(Path::new(&m.path))).max_by_key(|m|m.path.len());
         #[cfg(windows)] { if mount.is_none(){let state_l=state.to_string_lossy().to_ascii_lowercase();mount=mounts.iter().filter(|m|state_l.starts_with(&m.path.to_ascii_lowercase())).max_by_key(|m|m.path.len());} }
         if !mount.is_some_and(|m|m.automatic_space_safe){return Err(err("state directory is not on an identified local fixed filesystem"));}
