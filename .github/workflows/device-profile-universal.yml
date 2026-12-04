@@ -1,7 +1,7 @@
-name: JARVIS universal platform validation
+name: JARVIS universal v2 validation
 on:
   push:
-    branches: [jarvis/device-profile-universal]
+    branches: [jarvis/device-profile-universal-v2]
     paths: ['ci-native/**', '.github/workflows/device-profile-universal.yml']
   workflow_dispatch:
 permissions:
@@ -57,13 +57,22 @@ jobs:
           cargo test --release --locked --features portable-adapter --target-dir target-portable
           cargo build --release --locked --features portable-adapter --target-dir target-portable
           python verification/compare_metrics.py target-portable/release portable
+      - name: Verify minimal std-only fallback without libc or directories
+        working-directory: ci-native
+        shell: bash
+        run: |
+          cargo test --release --locked --no-default-features --features portable-adapter --target-dir target-std
+          cargo build --release --locked --no-default-features --features portable-adapter --target-dir target-std
+          python verification/compare_metrics.py target-std/release std_only
+          python verification/compare_metrics.py ../baseline/ci-native/target/release baseline_repeat
+          python verification/compare_metrics.py target/release updated_repeat
   cross-check:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        target: [aarch64-linux-android, armv7-linux-androideabi, i686-linux-android, x86_64-linux-android, x86_64-unknown-freebsd, x86_64-unknown-netbsd, x86_64-pc-solaris, x86_64-unknown-illumos, riscv64gc-unknown-linux-gnu, powerpc64le-unknown-linux-gnu, i686-unknown-linux-gnu, s390x-unknown-linux-gnu, loongarch64-unknown-linux-gnu]
+        target: [aarch64-linux-android, armv7-linux-androideabi, i686-linux-android, x86_64-linux-android, x86_64-unknown-freebsd, x86_64-unknown-netbsd, x86_64-pc-solaris, x86_64-unknown-illumos, riscv64gc-unknown-linux-gnu, powerpc64le-unknown-linux-gnu, i686-unknown-linux-gnu, s390x-unknown-linux-gnu, loongarch64-unknown-linux-gnu, sparcv9-sun-solaris, armv7-unknown-linux-gnueabihf, x86_64-unknown-linux-musl]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,6 +83,45 @@ jobs:
         run: |
           rustup target add ${{ matrix.target }}
           cargo check --target ${{ matrix.target }} --lib
+  std-cross:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: ci-native
+      - name: Compile pure std fallback for WASI
+        working-directory: ci-native
+        run: |
+          rustup target add wasm32-wasip1
+          cargo check --target wasm32-wasip1 --no-default-features --features portable-adapter --lib
+  emulated-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: riscv64gc-unknown-linux-gnu, gcc: riscv64-linux-gnu, qemu: riscv64, envkey: RISCV64GC_UNKNOWN_LINUX_GNU}
+          - {target: powerpc64le-unknown-linux-gnu, gcc: powerpc64le-linux-gnu, qemu: ppc64le, envkey: POWERPC64LE_UNKNOWN_LINUX_GNU}
+          - {target: s390x-unknown-linux-gnu, gcc: s390x-linux-gnu, qemu: s390x, envkey: S390X_UNKNOWN_LINUX_GNU}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, sparse-checkout: ci-native}
+      - name: Install free emulation and target linker
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y qemu-user gcc-${{ matrix.gcc }}
+          rustup target add ${{ matrix.target }}
+      - name: Build and execute target tests via QEMU user mode
+        working-directory: ci-native
+        run: |
+          export CARGO_TARGET_${{ matrix.envkey }}_LINKER=${{ matrix.gcc }}-gcc
+          export CARGO_TARGET_${{ matrix.envkey }}_RUNNER="qemu-${{ matrix.qemu }} -L /usr/${{ matrix.gcc }}"
+          cargo test --release --target ${{ matrix.target }}
+          cargo build --release --target ${{ matrix.target }}
+          qemu-${{ matrix.qemu }} -L /usr/${{ matrix.gcc }} target/${{ matrix.target }}/release/jarvis-device-profile --state /tmp/jarvis-qemu-state --bench 100
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -163,7 +211,7 @@ jobs:
       - uses: vmactions/netbsd-vm@v1
         with:
           usesh: true
-          prepare: pkgin -y install rust
+          prepare: /usr/sbin/pkg_add rust
           run: |
             set -e
             uname -srm
@@ -181,7 +229,7 @@ jobs:
       - uses: vmactions/solaris-vm@d30dd6c228c8661ade859e36ead7660b9a62efcc
         with:
           usesh: true
-          prepare: pkg install developer/rust
+          prepare: pkg install developer/rust/rustc developer/rust/cargo
           run: |
             set -e
             uname -srm
