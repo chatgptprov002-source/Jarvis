@@ -17,7 +17,7 @@ type Cf=*const c_void;
     fn CFRelease(obj:Cf);
 }
 fn platform_uuid()->Option<String>{unsafe{let matching=IOServiceMatching(c"IOPlatformExpertDevice".as_ptr());if matching.is_null(){return None;}let service=IOServiceGetMatchingService(0,matching);if service==0{return None;}let key=CFStringCreateWithCString(null(),c"IOPlatformUUID".as_ptr(),0x08000100);if key.is_null(){IOObjectRelease(service);return None;}let v=IORegistryEntryCreateCFProperty(service,key,null(),0);CFRelease(key);IOObjectRelease(service);if v.is_null(){return None;}let mut buf=[0i8;256];let ok=CFGetTypeID(v)==CFStringGetTypeID()&&CFStringGetCString(v,buf.as_mut_ptr(),buf.len() as isize,0x08000100)!=0;let s=if ok{CStr::from_ptr(buf.as_ptr()).to_str().ok().map(str::to_owned)}else{None};CFRelease(v);s}}
-// Native Foundation API, no osascript/defaults/system_profiler.
+// Native Foundation API, no `osascript`/`defaults`/`system_profiler`.
 #[link(name="Foundation",kind="framework")]extern "C"{fn NSSearchPathForDirectoriesInDomains(dir:usize,domain:usize,expand:u8)->*mut c_void;}
 #[link(name="objc")]extern "C"{fn objc_getClass(name:*const libc::c_char)->*mut c_void;fn sel_registerName(name:*const libc::c_char)->*mut c_void;fn objc_msgSend();fn objc_autoreleasePoolPush()->*mut c_void;fn objc_autoreleasePoolPop(pool:*mut c_void);}
 fn foundation_path(name:&str)->Option<Folder>{let (d,domain)=match name{"desktop"=>(12,1),"downloads"=>(15,1),"documents"=>(9,1),"pictures"=>(19,1),"music"=>(18,1),"videos"=>(17,1),"public"=>(21,1),"config"|"data"|"local_data"=>(14,1),"cache"=>(13,1),"applications"=>(1,2),_=>return None};unsafe{
