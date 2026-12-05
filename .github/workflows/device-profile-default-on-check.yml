@@ -1,0 +1,67 @@
+name: Verify default-on Device Profile startup
+on:
+  push:
+    branches: [jarvis/universal-v2-windows-package]
+    paths: ['.github/workflows/device-profile-default-on-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  startup:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: JARVIS-Universal-V2-Windows-x64-verified
+          run-id: 47450797293
+          github-token: ${{ github.token }}
+          path: original
+      - name: Apply exact startup changes and check real native initialization
+        shell: python
+        run: |
+          import ast, hashlib, os, pathlib, tempfile, sys
+          root=pathlib.Path("original/JARVIS").resolve()
+          p=root/"core/device_profile.py"
+          data=p.read_bytes()
+          old=b'os.environ.get("JARVIS_DEVICE_PROFILE", "0")'
+          assert data.count(old)==1
+          p.write_bytes(data.replace(old,b'os.environ.get("JARVIS_DEVICE_PROFILE", "1")').replace(b'Feature stays off by default until the native library passes the target-OS test gate.',b'Enabled by default; set JARVIS_DEVICE_PROFILE=0 to opt out.'))
+          dll=root/"native/device_profile/bin/jarvis_device_profile.dll"
+          assert hashlib.sha256(dll.read_bytes()).hexdigest()=="a9c08e78713935d09dbe4a2cefb8000166afd8c31d89425d17183a319b2c7e7c"
+          sys.path.insert(0,str(root))
+          os.environ.pop("JARVIS_DEVICE_PROFILE",None)
+          os.environ.pop("JARVIS_AWARENESS",None)
+          from core import device_profile as dp
+          from core import awareness as aw
+          assert dp.enabled() and aw.is_enabled()
+          tree=ast.parse((root/"main.py").read_bytes())
+          cls=next(x for x in tree.body if isinstance(x,ast.ClassDef) and x.name=="JarvisLive")
+          init=next(x for x in cls.body if isinstance(x,ast.FunctionDef) and x.name=="__init__")
+          calls=[x for x in init.body if isinstance(x,ast.Try) and any(isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and isinstance(n.func.value,ast.Name) and n.func.value.id in ("_device_profile","_awareness") and n.func.attr=="start" for n in ast.walk(x))]
+          assert len(calls)==2
+          startup=compile(ast.Module(body=calls,type_ignores=[]),str(root/"main.py"),"exec")
+          # The main.py startup blocks execute unchanged, but avoid GUI/network/API key and desktop watcher side effects.
+          from unittest.mock import patch
+          with tempfile.TemporaryDirectory(prefix="jarvis-default-on-") as state:
+              os.environ["JARVIS_STATE_DIR"]=state
+              for i in range(2):
+                  with patch.object(aw,"start",wraps=lambda: None) as aw_start:
+                      ns={}
+                      exec(startup,ns)
+                      aw_start.assert_called_once_with()
+                      assert ns["_dp"]["adapter"]=="native"
+                      assert (pathlib.Path(state)/"device-v1/profile.json").is_file()
+                      assert dp.get().query("capabilities")["provider_level"]=="native"
+                      print("DEFAULT_ON_STARTUP_OK",ns["_dp"]["startup_status"])
+                      dp.close()
+              os.environ["JARVIS_DEVICE_PROFILE"]="0"
+              assert dp.start() is None and aw.is_enabled()
+              os.environ["JARVIS_AWARENESS"]="0"
+              assert not aw.is_enabled()
+              print("INDEPENDENT_FLAGS_OK")
